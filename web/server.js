@@ -1,6 +1,6 @@
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -27,8 +27,84 @@ const OLLAMA_URL = process.env.OLLAMA_URL || "http://127.0.0.1:11434";
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || "gemma3:4b";
 const OLLAMA_CHAT_TIMEOUT_MS = Number(process.env.OLLAMA_CHAT_TIMEOUT_MS || 90000);
 const BLENDER_BIN = process.env.BLENDER_BIN || "/Applications/Blender.app/Contents/MacOS/Blender";
+const CACHE_TTL_MS = Number(process.env.SMART_HEALTH_CACHE_TTL_MS || 15 * 60 * 1000);
+const CACHE_MAX_ENTRIES = Number(process.env.SMART_HEALTH_CACHE_MAX_ENTRIES || 80);
 const DATA_DIR = path.join(__dirname, "data");
 if (!existsSync(DATA_DIR)) mkdirSync(DATA_DIR, { recursive: true });
+
+class TimedLruCache {
+  constructor(maxEntries = CACHE_MAX_ENTRIES, ttlMs = CACHE_TTL_MS) {
+    this.maxEntries = maxEntries;
+    this.ttlMs = ttlMs;
+    this.entries = new Map();
+  }
+
+  get(key) {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key, value) {
+    this.entries.delete(key);
+    this.entries.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+    while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value);
+    return value;
+  }
+}
+
+const promptNormalizationCache = new TimedLruCache(80);
+const extractionCache = new TimedLruCache(80);
+const pubtatorCache = new TimedLruCache(80);
+const literatureCache = new TimedLruCache(160);
+const guidelineCache = new TimedLruCache(160);
+const designResultCache = new TimedLruCache(40, Number(process.env.SMART_HEALTH_RESULT_CACHE_TTL_MS || 10 * 60 * 1000));
+const inFlightStages = new Map();
+
+function cacheFingerprint(...parts) {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+async function cachedStage(cache, key, producer) {
+  const cached = cache.get(key);
+  if (cached !== undefined) return { value: cached, hit: true };
+  if (inFlightStages.has(key)) return { value: await inFlightStages.get(key), hit: true };
+  const promise = Promise.resolve().then(producer);
+  inFlightStages.set(key, promise);
+  try {
+    const value = await promise;
+    cache.set(key, value);
+    return { value, hit: false };
+  } finally {
+    inFlightStages.delete(key);
+  }
+}
+
+function documentFingerprint(documents = []) {
+  return cacheFingerprint((documents || []).map((document) => ({
+    name: document?.name || "",
+    type: document?.type || "",
+    text: document?.text || "",
+    data: document?.data || ""
+  })));
+}
+
+function imageAttachments(documents = []) {
+  return (documents || [])
+    .filter((document) => String(document?.type || "").startsWith("image/") && document.imageData)
+    .slice(0, 3)
+    .map((document) => document.imageData);
+}
+
+function publicSupplementalDocuments(documents = []) {
+  return (documents || []).map(({ imageData, ...document }) => document);
+}
 
 const authDb = new DatabaseSync(path.join(DATA_DIR, "auth.sqlite"));
 authDb.exec(`
@@ -367,18 +443,22 @@ function genericConditionQueries({ extractedDisease, prompt, symptomPhrase, devi
 }
 
 async function pubtatorDiseaseCandidates(input) {
-  const candidates = [];
-  for (const query of genericConditionQueries(input).slice(0, 7)) {
-    try {
-      const suggestions = await suggestDiseaseNames(query.text, 4);
-      suggestions.forEach((name, index) => {
-        addUniqueCandidate(candidates, name, `PubTator suggestion for "${query.text}"`, 92 - index * 4);
-      });
-    } catch {
-      // PubTator is best-effort; local prompt inference remains the fallback.
+  const key = `pubtator:${cacheFingerprint(input)}`;
+  const cached = await cachedStage(pubtatorCache, key, async () => {
+    const candidates = [];
+    for (const query of genericConditionQueries(input).slice(0, 7)) {
+      try {
+        const suggestions = await suggestDiseaseNames(query.text, 4);
+        suggestions.forEach((name, index) => {
+          addUniqueCandidate(candidates, name, `PubTator suggestion for "${query.text}"`, 92 - index * 4);
+        });
+      } catch {
+        // PubTator is best-effort; local prompt inference remains the fallback.
+      }
     }
-  }
-  return candidates;
+    return candidates;
+  });
+  return cached.value;
 }
 
 function diseaseResolverCandidates({ extractedDisease, canonicalDisease, pubtatorCandidates = [], prompt, symptomPhrase, deviceIntent }) {
@@ -686,6 +766,14 @@ async function textFromUploadedDocument(document, warnings) {
   const buffer = Buffer.from(base64, "base64");
 
   try {
+    if (mimeType.startsWith("image/")) {
+      return {
+        name,
+        type: mimeType,
+        text: "User-provided visual design reference. Inspect the attached image together with the written prompt; do not treat it as a validated engineering drawing.",
+        imageData: base64
+      };
+    }
     if (mimeType.includes("pdf") || name.toLowerCase().endsWith(".pdf")) {
       const parser = new PDFParse({ data: buffer });
       try {
@@ -752,20 +840,26 @@ function parseEngineeringPrompt(raw, fallback) {
   }
 }
 
-async function normalizePromptForRole(prompt, role, warnings) {
+async function normalizePromptForRole(prompt, role, warnings, supplementalDocuments = []) {
   const normalizedRole = Object.hasOwn(PROMPT_ROLE_LABELS, role) ? role : "common";
   try {
-    const raw = await callOllama(
-      [
-        { role: "system", content: ENGINEERING_PROMPT_SYSTEM_PROMPT },
-        {
-          role: "user",
-          content: `Prompt author: ${PROMPT_ROLE_LABELS[normalizedRole]}\nOriginal request: ${String(prompt).slice(0, 4000)}`
-        }
-      ],
-      { format: "json" }
-    );
-    const normalized = parseEngineeringPrompt(raw, String(prompt).trim());
+    const images = imageAttachments(supplementalDocuments);
+    const key = `prompt-normalize:${cacheFingerprint(normalizedRole, String(prompt).trim(), images)}`;
+    const { value: normalized } = await cachedStage(promptNormalizationCache, key, async () => {
+      const userMessage = {
+        role: "user",
+        content: `Prompt author: ${PROMPT_ROLE_LABELS[normalizedRole]}\nOriginal request: ${String(prompt).slice(0, 4000)}`
+      };
+      if (images.length) userMessage.images = images;
+      const raw = await callOllama(
+        [
+          { role: "system", content: ENGINEERING_PROMPT_SYSTEM_PROMPT },
+          userMessage
+        ],
+        { format: "json" }
+      );
+      return parseEngineeringPrompt(raw, String(prompt).trim());
+    });
     return {
       role: normalizedRole,
       roleLabel: PROMPT_ROLE_LABELS[normalizedRole],
@@ -784,22 +878,25 @@ async function normalizePromptForRole(prompt, role, warnings) {
   }
 }
 
-async function normalizeRefinementForRole(prompt, role, previousResult, warnings) {
+async function normalizeRefinementForRole(prompt, role, previousResult, warnings, supplementalDocuments = []) {
   const normalizedRole = Object.hasOwn(PROMPT_ROLE_LABELS, role) ? role : previousResult?.promptProfile?.role || "common";
   try {
+    const images = imageAttachments(supplementalDocuments);
+    const refinementMessage = {
+      role: "user",
+      content: [
+        `Prompt author: ${PROMPT_ROLE_LABELS[normalizedRole]}`,
+        `Existing engineering prompt: ${previousResult?.promptProfile?.engineeringPrompt || "not recorded"}`,
+        `Existing device concept: ${previousResult?.cadLayout?.device || "not recorded"}`,
+        `Original refinement request: ${String(prompt).slice(0, 4000)}`,
+        "Rewrite this follow-up as an engineering-ready design refinement. Preserve that it is a refinement of the existing device, not a brand-new request."
+      ].join("\n")
+    };
+    if (images.length) refinementMessage.images = images;
     const raw = await callOllama(
       [
         { role: "system", content: ENGINEERING_PROMPT_SYSTEM_PROMPT },
-        {
-          role: "user",
-          content: [
-            `Prompt author: ${PROMPT_ROLE_LABELS[normalizedRole]}`,
-            `Existing engineering prompt: ${previousResult?.promptProfile?.engineeringPrompt || "not recorded"}`,
-            `Existing device concept: ${previousResult?.cadLayout?.device || "not recorded"}`,
-            `Original refinement request: ${String(prompt).slice(0, 4000)}`,
-            "Rewrite this follow-up as an engineering-ready design refinement. Preserve that it is a refinement of the existing device, not a brand-new request."
-          ].join("\n")
-        }
+        refinementMessage
       ],
       { format: "json" }
     );
@@ -1463,24 +1560,27 @@ async function generateIdeation({ prompt, promptProfile, evidenceBlocks, supplem
     summarizePriorDeviceSignals(priorDeviceSignals, preservationPrompt)
   ].filter(Boolean).join("\n\n");
   try {
+    const ideationMessage = {
+      role: "user",
+      content: [
+        `Original user prompt: ${promptProfile.originalPrompt}`,
+        `Prompt author: ${promptProfile.roleLabel}`,
+        `Engineering retrieval prompt: ${prompt}`,
+        `Requested options: ${numOptions}`,
+        "",
+        `Prior similar device/form-factor evidence:\n${priorDeviceEvidence}`,
+        "",
+        compactEvidenceForIdeation(evidenceBlocks),
+        "",
+        `Uploaded supplemental documents:\n${summarizeSupplementalDocuments(supplementalDocuments)}`
+      ].join("\n")
+    };
+    const images = imageAttachments(supplementalDocuments);
+    if (images.length) ideationMessage.images = images;
     const raw = await callOllama(
       [
         { role: "system", content: IDEATION_SYSTEM_PROMPT },
-        {
-          role: "user",
-          content: [
-            `Original user prompt: ${promptProfile.originalPrompt}`,
-            `Prompt author: ${promptProfile.roleLabel}`,
-            `Engineering retrieval prompt: ${prompt}`,
-            `Requested options: ${numOptions}`,
-            "",
-            `Prior similar device/form-factor evidence:\n${priorDeviceEvidence}`,
-            "",
-            compactEvidenceForIdeation(evidenceBlocks),
-            "",
-            `Uploaded supplemental documents:\n${summarizeSupplementalDocuments(supplementalDocuments)}`
-          ].join("\n")
-        }
+        ideationMessage
       ],
       { format: "json" }
     );
@@ -1632,6 +1732,7 @@ function componentSpec(id, type, material, placement, constraint, impactLabel, i
 
 function deterministicCadLayoutFromConcept({ result, concept }) {
   const context = [
+    result?.promptProfile?.originalPrompt,
     result?.promptProfile?.engineeringPrompt,
     concept?.title,
     concept?.formFactor,
@@ -1639,6 +1740,7 @@ function deterministicCadLayoutFromConcept({ result, concept }) {
     concept?.professionalDescription
   ].filter(Boolean).join(" ");
   const formFactor = sanitizeCadFormFactor(concept?.formFactor, context);
+  const referenceForm = formFactor === "cast" && /\b(ankle|sprain|foot|brace)\b/i.test(context) ? "ankle-brace" : formFactor;
   const evidence = conceptEvidenceSummary(result, concept);
   const deviceName = concept?.title || `${formFactor} engineering concept`;
   const dimensionsByForm = {
@@ -1718,6 +1820,7 @@ function deterministicCadLayoutFromConcept({ result, concept }) {
   return {
     device: `${deviceName} Engineering Spec`,
     formFactor,
+    referenceForm,
     dimensions,
     components: components.slice(0, 7),
     caveat: "Engineering-spec concept preview only. The geometry, materials, electronics, and constraints require qualified human review before clinical, safety, regulatory, or manufacturing use."
@@ -2055,7 +2158,7 @@ const server = http.createServer(async (req, res) => {
       const result = directCadResultFromPrompt({
         prompt,
         audience: audience || "engineer",
-        documents: supplementalDocuments,
+        documents: publicSupplementalDocuments(supplementalDocuments),
         warnings
       });
       return sendJson(res, 200, result);
@@ -2074,19 +2177,37 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: "prompt is required" });
       }
 
+      const resultCacheKey = `design-result:${cacheFingerprint(
+        OLLAMA_MODEL,
+        String(prompt).trim(),
+        audience || "common",
+        Number(numOptions) || 3,
+        documentFingerprint(documents)
+      )}`;
+      const cachedResult = designResultCache.get(resultCacheKey);
+      if (cachedResult) {
+        return sendJson(res, 200, { ...cachedResult, performance: { cache: "hit", cacheTtlMs: designResultCache.ttlMs } });
+      }
+
       const warnings = [];
       const supplementalDocuments = await parseUploadedDocuments(documents, warnings);
-      const promptProfile = await normalizePromptForRole(prompt, audience, warnings);
+      const promptProfile = await normalizePromptForRole(prompt, audience, warnings, supplementalDocuments);
       const retrievalPrompt = promptProfile.engineeringPrompt || String(prompt).trim();
 
-      const extractionRaw = await callOllama(
-        [
-          { role: "system", content: EXTRACTION_SYSTEM_PROMPT },
-          { role: "user", content: retrievalPrompt.slice(0, 4000) }
-        ],
-        { format: "json" }
-      );
-      const extraction = enrichExtractionFromPrompt(parseExtraction(extractionRaw), retrievalPrompt);
+      const inputImages = imageAttachments(supplementalDocuments);
+      const extractionKey = `extraction:${cacheFingerprint(retrievalPrompt, inputImages)}`;
+      const { value: extraction } = await cachedStage(extractionCache, extractionKey, async () => {
+        const extractionMessage = { role: "user", content: retrievalPrompt.slice(0, 4000) };
+        if (inputImages.length) extractionMessage.images = inputImages;
+        const extractionRaw = await callOllama(
+          [
+            { role: "system", content: EXTRACTION_SYSTEM_PROMPT },
+            extractionMessage
+          ],
+          { format: "json" }
+        );
+        return enrichExtractionFromPrompt(parseExtraction(extractionRaw), retrievalPrompt);
+      });
 
       let subgraph = null;
       const diseaseResolution = await resolveDiseaseForPrimeKG({
@@ -2119,16 +2240,20 @@ const server = http.createServer(async (req, res) => {
 
       let papers = [];
       for (const query of queries) {
-        try {
-          const results = await searchPapers(query, 3);
-          papers.push(...results);
-        } catch (error) {
+        const [semanticResult, europeResult] = await Promise.allSettled([
+          cachedStage(literatureCache, `semantic-scholar:${cacheFingerprint(query, 3)}`, () => searchPapers(query, 3)),
+          cachedStage(literatureCache, `europe-pmc:${cacheFingerprint(query, 3)}`, () => searchEuropePmc(query, 3))
+        ]);
+        if (semanticResult.status === "fulfilled") {
+          papers.push(...semanticResult.value.value);
+        } else {
+          const error = semanticResult.reason;
           warnings.push(`Semantic Scholar search failed for "${query}": ${error instanceof Error ? error.message : String(error)}`);
         }
-        try {
-          const results = await searchEuropePmc(query, 3);
-          papers.push(...results);
-        } catch (error) {
+        if (europeResult.status === "fulfilled") {
+          papers.push(...europeResult.value.value);
+        } else {
+          const error = europeResult.reason;
           warnings.push(`Europe PMC search failed for "${query}": ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -2157,8 +2282,15 @@ const server = http.createServer(async (req, res) => {
             extraction
           });
           const allGuidelineHits = [];
-          for (const guidelineQuery of guidelineQueries) {
-            allGuidelineHits.push(...await guidelines.searchGuidelines(guidelineQuery, 6));
+          const guidelineResults = await Promise.allSettled(guidelineQueries.map((guidelineQuery) => (
+            cachedStage(guidelineCache, `guidelines:${cacheFingerprint(guidelineQuery, 6)}`, () => guidelines.searchGuidelines(guidelineQuery, 6))
+          )));
+          for (const guidelineResult of guidelineResults) {
+            if (guidelineResult.status === "fulfilled") {
+              allGuidelineHits.push(...guidelineResult.value.value);
+            } else {
+              throw guidelineResult.reason;
+            }
           }
           guidelineHits = rerankGuidelinesByPrompt(
             mergeGuidelineHits(allGuidelineHits),
@@ -2193,7 +2325,7 @@ const server = http.createServer(async (req, res) => {
         prompt: retrievalPrompt,
         promptProfile,
         evidenceBlocks,
-        supplementalDocuments,
+        supplementalDocuments: publicSupplementalDocuments(supplementalDocuments),
         numOptions,
         papers,
         guidelines: guidelineHits,
@@ -2202,10 +2334,10 @@ const server = http.createServer(async (req, res) => {
         warnings
       });
 
-      return sendJson(res, 200, {
+      const responsePayload = {
         kgGrounded: Boolean(subgraph),
         promptProfile,
-        supplementalDocuments,
+        supplementalDocuments: publicSupplementalDocuments(supplementalDocuments),
         extraction,
         subgraph,
         literature: papers,
@@ -2217,7 +2349,9 @@ const server = http.createServer(async (req, res) => {
         selectedConcept: null,
         cadLayout: null,
         warnings
-      });
+      };
+      designResultCache.set(resultCacheKey, responsePayload);
+      return sendJson(res, 200, { ...responsePayload, performance: { cache: "miss", cacheTtlMs: designResultCache.ttlMs } });
     } catch (error) {
       return sendJson(res, 500, {
         error: "Design search failed",
@@ -2239,7 +2373,7 @@ const server = http.createServer(async (req, res) => {
       const warnings = [...(previousResult.warnings || [])];
       const newDocuments = await parseUploadedDocuments(documents, warnings);
       const supplementalDocuments = [...(previousResult.supplementalDocuments || []), ...newDocuments].slice(-6);
-      const refinementProfile = await normalizeRefinementForRole(prompt, audience, previousResult, warnings);
+      const refinementProfile = await normalizeRefinementForRole(prompt, audience, previousResult, warnings, supplementalDocuments);
       const solutionGraph = buildSolutionGraph({
         prompt: [
           previousResult.promptProfile?.originalPrompt,
@@ -2258,7 +2392,7 @@ const server = http.createServer(async (req, res) => {
         prompt: `${previousResult.promptProfile?.engineeringPrompt || previousPrompt || ""}\nIdeation refinement: ${refinementProfile.engineeringPrompt}\nPrevious options: ${JSON.stringify(previousResult.ideation?.options || []).slice(0, 5000)}`,
         promptProfile: previousResult.promptProfile || { originalPrompt: previousPrompt || "", roleLabel: refinementProfile.roleLabel },
         evidenceBlocks,
-        supplementalDocuments,
+        supplementalDocuments: publicSupplementalDocuments(supplementalDocuments),
         numOptions: optionCount,
         papers: previousResult.literature || [],
         guidelines: previousResult.guidelines || [],
@@ -2273,7 +2407,7 @@ const server = http.createServer(async (req, res) => {
         ideation,
         selectedConcept: null,
         cadLayout: null,
-        supplementalDocuments,
+        supplementalDocuments: publicSupplementalDocuments(supplementalDocuments),
         solutionGraph,
         warnings,
         latestRefinementProfile: refinementProfile,

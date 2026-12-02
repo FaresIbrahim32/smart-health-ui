@@ -187,6 +187,58 @@ function buildCastAssembly(layout, components) {
   ];
 }
 
+function buildAnkleBraceAssembly(layout, components) {
+  const scale = envelopeScale(layout, { lengthMm: 180, widthMm: 85, heightMm: 45 });
+  const base = {
+    id: "ankle-brace-frame",
+    type: "Ankle brace frame",
+    material: "breathable semi-rigid polymer with soft liner interfaces",
+    groundedIn: "uploaded ankle-brace reference and selected cast concept"
+  };
+  const leftRail = transforms.translate(
+    [-0.62 * scale.x, 0.04 * scale.y, 0],
+    roundedBox([0.2 * scale.x, 2.05 * scale.y, 0.3 * scale.z], 0.06, 18)
+  );
+  const rightRail = transforms.translate(
+    [0.62 * scale.x, 0.04 * scale.y, 0],
+    roundedBox([0.2 * scale.x, 2.05 * scale.y, 0.3 * scale.z], 0.06, 18)
+  );
+  const heelBridge = transforms.translate(
+    [0, -0.93 * scale.y, 0],
+    roundedBox([1.42 * scale.x, 0.22 * scale.y, 0.34 * scale.z], 0.06, 18)
+  );
+  const footbed = transforms.translate(
+    [0, -1.17 * scale.y, -0.18 * scale.z],
+    roundedBox([1.5 * scale.x, 0.82 * scale.y, 0.18 * scale.z], 0.07, 18)
+  );
+  const upperStrap = transforms.translate(
+    [0, 0.32 * scale.y, 0.24 * scale.z],
+    roundedBox([1.2 * scale.x, 0.14 * scale.y, 0.16 * scale.z], 0.04, 16)
+  );
+  const ankleOpening = transforms.translate(
+    [0, 0.18 * scale.y, 0.28 * scale.z],
+    transforms.rotateX(
+      Math.PI / 2,
+      primitives.torus({ innerRadius: 0.45 * scale.x, outerRadius: 0.53 * scale.x, innerSegments: 20, outerSegments: 48 })
+    )
+  );
+  const positions = [
+    [-0.72, -0.54, 0.22], [0.72, -0.54, 0.22],
+    [-0.72, 0.5, 0.24], [0.72, 0.5, 0.24],
+    [0, 0.34, 0.38], [0, -0.92, 0.16]
+  ];
+  return [
+    partFromGeom(base, booleans.union(leftRail, rightRail, heelBridge, footbed, upperStrap), SLOT_COLOR.base),
+    partFromGeom({
+      id: "ankle-opening",
+      type: "Ankle opening and comfort ring",
+      material: "soft elastomer interface",
+      groundedIn: "uploaded ankle-brace reference and comfort requirement"
+    }, ankleOpening, SLOT_COLOR.contact),
+    ...buildMountedParts(components, positions, 0.72)
+  ];
+}
+
 function buildPatchAssembly(layout, components) {
   const scale = envelopeScale(layout, { lengthMm: 85, widthMm: 55, heightMm: 9 });
   const base = {
@@ -257,8 +309,10 @@ function buildClipOnAssembly(layout, components) {
 export function buildAssembly(layout) {
   const ordered = [...(layout.components || [])].sort((a, b) => (classifySlot(a) === "housing" ? -1 : classifySlot(b) === "housing" ? 1 : 0));
   const formFactor = inferFormFactor(layout);
+  const layoutText = `${layout.referenceForm || ""} ${layout.device || ""} ${layout.caveat || ""}`.toLowerCase();
   const parts =
     formFactor === "mouthguard" ? buildMouthguardAssembly(layout, ordered) :
+    formFactor === "cast" && /\bankle-brace|ankle|sprain|foot|brace\b/.test(layoutText) ? buildAnkleBraceAssembly(layout, ordered) :
     formFactor === "cast" ? buildCastAssembly(layout, ordered) :
     formFactor === "patch" ? buildPatchAssembly(layout, ordered) :
     formFactor === "handheld" ? buildHandheldAssembly(layout, ordered) :

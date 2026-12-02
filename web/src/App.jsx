@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useMemo, useState } from "react";
+import React, { Component, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -49,7 +49,7 @@ import {
   Zap,
   X
 } from "lucide-react";
-import { Canvas } from "@react-three/fiber";
+import { Canvas, useFrame } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -227,6 +227,7 @@ const workflowModes = [
 const AUTH_STORAGE_KEY = "smart-health-session";
 const THEME_STORAGE_KEY = "smart-health-theme";
 const DESIGN_WORKSPACE_STORAGE_KEY = "smart-health-design-workspace";
+const SIDEBAR_STORAGE_KEY = "smart-health-sidebar-open";
 const THEMES = ["navy", "dark", "light"];
 const THEME_LABEL = {
   navy: "Navy",
@@ -370,6 +371,7 @@ function buildInstantSpecLayout(result, concept) {
     : "Requested-form enclosure";
   const signalText = `${result?.promptProfile?.engineeringPrompt || ""} ${result?.extraction?.deviceIntent || ""} ${result?.extraction?.symptomPhrase || ""}`.toLowerCase();
   const conceptText = `${signalText} ${concept.title || ""} ${concept.formFactor || ""} ${concept.plainDescription || ""} ${concept.professionalDescription || ""} ${concept.bestFor || ""}`.toLowerCase();
+  const referenceForm = formFactor === "cast" && /\b(ankle|sprain|foot|brace)\b/.test(conceptText) ? "ankle-brace" : formFactor;
   const spec = (id, type, material, placement, constraint, impactLabel, value, groundedIn) => ({ id, type, material, placement, constraint, impactLabel, impact: value, groundedIn });
   const usesElectronics = /\b(track|monitor|sensor|smart|app|alert|sync|bluetooth|wireless|measure|level|volume|hydrate|sweat|pulse|oxygen|respir|motion|temperature)\b/.test(conceptText);
   const needsSensor = /\b(track|monitor|sensor|measure|detect|level|volume|sweat|hydration|pulse|oxygen|respir|motion|temperature|glucose|pressure)\b/.test(conceptText);
@@ -412,6 +414,7 @@ function buildInstantSpecLayout(result, concept) {
   return {
     device: `${concept.title} Engineering Spec`,
     formFactor,
+    referenceForm,
     dimensions,
     components: components.slice(0, 7),
     caveat: "Engineering-spec concept preview only. Specs and geometry require qualified human review before clinical, safety, regulatory, or manufacturing use."
@@ -575,7 +578,13 @@ function App() {
   const [futureDirectionDraft, setFutureDirectionDraft] = useState(null);
   const [currentVersionId, setCurrentVersionId] = useState(storedWorkspace.currentVersionId || null);
   const [acceptedVersionId, setAcceptedVersionId] = useState(storedWorkspace.acceptedVersionId || null);
-  const [sidebarOpen, setSidebarOpen] = useState(storedWorkspace.sidebarOpen ?? true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
   const [theme, setTheme] = useState(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -603,6 +612,14 @@ function App() {
       // Theme still works for the current session without storage.
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarOpen));
+    } catch {
+      // The compact navigation preference still applies for the current session.
+    }
+  }, [sidebarOpen]);
 
   useEffect(() => {
     if (authStatus !== "signed-in") return;
@@ -764,7 +781,7 @@ function App() {
     <main className="app">
       <header className="topbar">
         <Logo />
-        <button className="sidebar-toggle" onClick={() => setSidebarOpen((open) => !open)} aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}>
+        <button className="sidebar-toggle" onClick={() => setSidebarOpen((open) => !open)} aria-label={sidebarOpen ? "Hide full navigation" : "Open full navigation"} title={sidebarOpen ? "Hide full navigation" : "Open full navigation"}>
           <Menu size={18} />
         </button>
         <nav className="top-actions">
@@ -816,6 +833,18 @@ function App() {
             <ActiveIcon size={22} />
             <span>{activePage.label}</span>
           </div>
+          {["target", "workflow", "new"].includes(active) && (
+            <div className="workflow-dna-page-backdrop" aria-hidden="true">
+              <Canvas orthographic camera={{ position: [0, 0, 8], zoom: 72 }}>
+                <ambientLight intensity={1.15} />
+                <pointLight position={[3, 2, 5]} intensity={2.2} color="#08c9d6" />
+                <pointLight position={[-3, -1, 3]} intensity={1.8} color="#41c96b" />
+                <group scale={[1.35, 1.35, 1.35]}>
+                  <DnaHelix />
+                </group>
+              </Canvas>
+            </div>
+          )}
           {!["pipeline", "knowledge", "history", "profile"].includes(active) && (
             <WorkflowProgress
               active={active}
@@ -887,10 +916,7 @@ function App() {
                 setEvidenceViewpoint(viewpoint);
                 setActive("evidence");
               }}
-              onOpenSolutions={(viewpoint) => {
-                setEvidenceViewpoint(viewpoint);
-                setActive("solutions");
-              }}
+              onOpenSolutions={() => setActive("solutions")}
               onRefined={(result) => {
                 setDesignResult(result);
                 setAcceptedPrompt("");
@@ -902,7 +928,7 @@ function App() {
             />
           )}
           {active === "evidence" && <EvidencePage prompt={designPrompt} result={designResult} viewpoint={evidenceViewpoint} onViewpointChange={setEvidenceViewpoint} onBack={() => setActive("results")} />}
-          {active === "solutions" && <PreviousSolutionsPage result={designResult} viewpoint={evidenceViewpoint} onViewpointChange={setEvidenceViewpoint} onBack={() => setActive("results")} />}
+          {active === "solutions" && <PreviousSolutionsPage result={designResult} onBack={() => setActive("results")} />}
           {active === "future" && <FutureDirectionsPage result={designResult} onBack={() => setActive("results")} onSelectDirection={(direction) => { setFutureDirectionDraft(direction); setActive("future-brief"); }} />}
           {active === "future-brief" && futureDirectionDraft && (
             <FutureDirectionBriefPage
@@ -1089,6 +1115,42 @@ function WorkflowProgress({ active, workflowMode, hasResult, hasAccepted, onNavi
         </div>
       )}
     </nav>
+  );
+}
+
+function DnaHelix() {
+  const helixRef = useRef();
+  useFrame((_, delta) => {
+    if (!helixRef.current) return;
+    helixRef.current.rotation.y += delta * 0.22;
+    helixRef.current.rotation.z = -0.38 + Math.sin(Date.now() * 0.00035) * 0.08;
+  });
+  const pairs = Array.from({ length: 17 }, (_, index) => {
+    const y = (index - 8) * 0.38;
+    const angle = index * 0.64;
+    const x = Math.sin(angle) * 0.9;
+    const z = Math.cos(angle) * 0.42;
+    return { y, x, z };
+  });
+  return (
+    <group ref={helixRef} rotation={[0.08, -0.18, -0.38]}>
+      {pairs.map(({ y, x, z }, index) => (
+        <group key={index}>
+          <mesh position={[x, y, z]}>
+            <sphereGeometry args={[0.1, 16, 12]} />
+            <meshStandardMaterial color={index % 2 ? "#08c9d6" : "#41c96b"} emissive={index % 2 ? "#08c9d6" : "#41c96b"} emissiveIntensity={0.65} transparent opacity={0.98} />
+          </mesh>
+          <mesh position={[-x, y, -z]}>
+            <sphereGeometry args={[0.1, 16, 12]} />
+            <meshStandardMaterial color={index % 2 ? "#41c96b" : "#08c9d6"} emissive={index % 2 ? "#41c96b" : "#08c9d6"} emissiveIntensity={0.65} transparent opacity={0.98} />
+          </mesh>
+          <mesh position={[0, y, 0]} rotation={[0, 0, Math.atan2(z, x || 0.001)]}>
+            <boxGeometry args={[Math.max(Math.abs(x) * 2, 0.35), 0.03, 0.03]} />
+            <meshStandardMaterial color="#1463ff" emissive="#1463ff" emissiveIntensity={0.45} transparent opacity={0.82} />
+          </mesh>
+        </group>
+      ))}
+    </group>
   );
 }
 
@@ -1324,7 +1386,6 @@ function TargetSelectionPage({ value, onSelect }) {
       <section className="setup-hero">
         <span className="phase-pill">Setup</span>
         <h1>Pick the ideation target.</h1>
-        <p>Choose what kind of product direction the system should explore before you decide whether to run the full architecture-to-engineering workflow.</p>
       </section>
       <div className="choice-grid setup-choice-grid">
         {ideationTargets.map(({ id, icon: Icon, title, description }) => (
@@ -1347,7 +1408,6 @@ function WorkflowSelectionPage({ value, target, onSelect, onBack }) {
       <section className="setup-hero">
         <span className="phase-pill">{targetLabel}</span>
         <h1>Choose the workflow depth.</h1>
-        <p>Phase 1 is concept ideation, trade-offs, viewpoints, evidence, and human review. Phase 2 is engineering specs, constraints, and CAD workspace output.</p>
       </section>
       <div className="workflow-grid">
         {workflowModes.map(({ id, title, label, icon: Icon, description }) => (
@@ -1379,8 +1439,6 @@ function NewDesignPage({ ideationTarget, workflowMode, result, onResult, onDirec
   const isComplete = hasIdeation(result);
   const activeAudience = promptAudiences.find((item) => item.id === promptAudience) || promptAudiences[0];
   const AudienceIcon = activeAudience.icon;
-  const targetLabel = ideationTargets.find((item) => item.id === ideationTarget)?.title || "CAD Design";
-  const workflowLabel = workflowModes.find((item) => item.id === workflowMode)?.label || "Phase 1 + Phase 2";
   const isPhase2Only = workflowMode === "phase2";
 
   useEffect(() => {
@@ -1438,11 +1496,11 @@ function NewDesignPage({ ideationTarget, workflowMode, result, onResult, onDirec
     }
   }
 
-  function advanceGuidedBrief(event) {
+  function advanceGuidedBrief(event, skipped = false) {
     event.preventDefault();
     const questions = guidedCadQuestions.slice(1);
     const question = questions[guidedStep];
-    const answer = String(guidedAnswers[question.key] || "").trim();
+    const answer = skipped ? GUIDED_SKIP_VALUE : String(guidedAnswers[question.key] || "").trim();
     if (!answer || status === "loading") return;
     const nextAnswers = { ...guidedAnswers, [question.key]: answer };
     if (guidedStep < questions.length - 1) {
@@ -1459,11 +1517,7 @@ function NewDesignPage({ ideationTarget, workflowMode, result, onResult, onDirec
       <div className="center-copy">
         <span className="phase-pill">{isPhase2Only ? "Phase 2 · Direct CAD" : "Phase 1 · Ideation"}</span>
         <h1>{isPhase2Only ? "Describe the object you want engineered into a CAD/spec concept." : "Explore the biological theory, evidence, and possible device concepts first."}</h1>
-        <p>{isPhase2Only ? "Use this when you already know the form, like a knee sleeve, cup holder, glove, or bottle. It skips disease/literature grounding and focuses on fit, comfort, constraints, standards references, specs, and CAD preview." : "Start here before engineering specs or CAD. The system translates your need into a retrieval prompt, gathers evidence, and returns human-reviewable concept options."}</p>
-        <div className="chip-row setup-summary">
-          <span className="chip">{targetLabel}</span>
-          <span className="chip">{workflowLabel}</span>
-        </div>
+        {isPhase2Only && <p>Use this when you already know the form, like a knee sleeve, cup holder, glove, or bottle. It skips disease/literature grounding and focuses on fit, comfort, constraints, standards references, specs, and CAD preview.</p>}
       </div>
       {audiencePickerOpen ? <>
         <h2>1. Who is writing the prompt?</h2>
@@ -1500,8 +1554,8 @@ function NewDesignPage({ ideationTarget, workflowMode, result, onResult, onDirec
         </label>}
         <label className="support-upload">
           <CloudUpload size={18} />
-          <span>{supportFiles.length ? `${supportFiles.length} source file${supportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report"}</span>
-          <input type="file" accept=".pdf,.txt,.md" multiple onChange={(event) => setSupportFiles(Array.from(event.target.files || []))} />
+          <span>{supportFiles.length ? `${supportFiles.length} source file${supportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report or image"}</span>
+          <input type="file" accept=".pdf,.txt,.md,image/*" multiple onChange={(event) => setSupportFiles(Array.from(event.target.files || []))} />
         </label>
       </div>
       {!followupStarted && <form className="composer" onSubmit={startGuidedBrief}>
@@ -1526,11 +1580,12 @@ function NewDesignPage({ ideationTarget, workflowMode, result, onResult, onDirec
           answers={guidedAnswers}
           status={status}
           error={error}
-          phaseLabel="Interactive Phase 1 + Phase 2"
+          phaseLabel="Interactive typical flow"
           submitLabel="Run evidence + ideation"
           loadingLabel="Running retrieval from the complete brief..."
           onChange={(value) => setGuidedAnswers((current) => ({ ...current, [guidedCadQuestions.slice(1)[guidedStep].key]: value }))}
           onSubmit={advanceGuidedBrief}
+          onSkip={() => advanceGuidedBrief({ preventDefault: () => {} }, true)}
           onBack={() => setGuidedStep((current) => Math.max(0, current - 1))}
         />
       )}
@@ -1585,6 +1640,40 @@ function GenerationSteps({ activeStep = 0, phase = "phase1" }) {
   );
 }
 
+function PromptTranslationSummary({ originalRequest, guidedBrief, engineeringPrompt }) {
+  const briefItems = [
+    ["Hardware", guidedBrief.hardwareParts],
+    ["Priority", guidedBrief.priority],
+    ["Materials / specs", guidedBrief.designSpecs],
+    ["Hardware protection", guidedBrief.hardwareProtection],
+    ["User fit", guidedBrief.biometrics],
+    ["Assembly", guidedBrief.complexity]
+  ].filter(([, value]) => value);
+  return (
+    <section className="prompt-translation-summary" aria-label="Prompt translation">
+      <article className="panel prompt-translation-card">
+        <div className="prompt-translation-heading">
+          <span className="eyebrow">Your starting request</span>
+          <MessageSquare size={18} />
+        </div>
+        <p>{originalRequest}</p>
+        {briefItems.length > 0 && <div className="guided-brief-list">
+          {briefItems.map(([label, value]) => <div key={label}><strong>{label}</strong><span>{value}</span></div>)}
+        </div>}
+      </article>
+      <article className="panel prompt-translation-card transformed-prompt-card">
+        <div className="prompt-translation-heading">
+          <span className="eyebrow">What the system searched</span>
+          <Search size={18} />
+        </div>
+        <h3>Transformed engineering prompt</h3>
+        <p>{engineeringPrompt || originalRequest}</p>
+        <small>This normalized prompt drives disease parsing, knowledge-graph lookup, literature retrieval, and concept ideation.</small>
+      </article>
+    </section>
+  );
+}
+
 function DesignResultsPage({ prompt, result, accepted, evidenceViewpoint, onEvidenceViewpointChange, onOpenEvidence, onOpenSolutions, onRefined, onAccept }) {
   const [refineAudience, setRefineAudience] = useState(result?.promptProfile?.role || "common");
   const [refinement, setRefinement] = useState("");
@@ -1595,6 +1684,8 @@ function DesignResultsPage({ prompt, result, accepted, evidenceViewpoint, onEvid
   const activeRefineAudience = promptAudiences.find((item) => item.id === refineAudience) || promptAudiences[0];
   const conceptOptions = result?.ideation?.options || [];
   const selectedConcept = conceptOptions.find((option) => option.id === selectedConceptId) || conceptOptions[0] || null;
+  const guidedBrief = result?.cadBrief || {};
+  const originalRequest = guidedBrief.device || result.promptProfile?.originalPrompt || prompt || "No original request recorded.";
 
   useEffect(() => {
     setSelectedConceptId(result?.selectedConcept?.id || result?.ideation?.recommendedOptionId || result?.ideation?.options?.[0]?.id || "");
@@ -1641,26 +1732,16 @@ function DesignResultsPage({ prompt, result, accepted, evidenceViewpoint, onEvid
       <section className="generated-hero">
         <div>
           <span className="eyebrow">Initial proposal ideation</span>
-          <h1>{result.ideation.summary || "Choose a concept direction"}</h1>
+          <h1>Choose a concept direction</h1>
           <div className="chip-row">
             <span className="chip">{result.promptProfile?.roleLabel || "Prompt author"}</span>
             <span className="chip">{conceptOptions.length} concept option{conceptOptions.length === 1 ? "" : "s"}</span>
             {result.supplementalDocuments?.length > 0 && <span className="chip">{result.supplementalDocuments.length} uploaded source{result.supplementalDocuments.length === 1 ? "" : "s"}</span>}
           </div>
-          <p>{prompt}</p>
-          {result.promptProfile?.engineeringPrompt && result.promptProfile.engineeringPrompt !== prompt && (
-            <div className="engineering-prompt-note">
-              <strong>Engineering retrieval prompt</strong>
-              <span>{result.promptProfile.engineeringPrompt}</span>
-            </div>
-          )}
-        </div>
-        <div className="completion-card">
-          <CheckCircle2 size={28} />
-          <strong>{accepted ? "Accepted concept" : "Concepts ready for review"}</strong>
-          <span>{accepted ? "RAG Exploration and CAD Workspace are using this concept." : "Pick the best direction, refine it, or upload more context."}</span>
         </div>
       </section>
+
+      <PromptTranslationSummary originalRequest={originalRequest} guidedBrief={guidedBrief} engineeringPrompt={result.promptProfile?.engineeringPrompt} />
 
       <section className="architecture-workspace">
         <div className="architecture-concepts">
@@ -1695,11 +1776,13 @@ function DesignResultsPage({ prompt, result, accepted, evidenceViewpoint, onEvid
             <p className="refine-depth-note">{activeRefineAudience.description}</p>
             <label className="support-upload refine-upload">
               <CloudUpload size={18} />
-              <span>{supportFiles.length ? `${supportFiles.length} source file${supportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report to refine ideation"}</span>
-              <input type="file" accept=".pdf,.txt,.md" multiple onChange={(event) => setSupportFiles(Array.from(event.target.files || []))} />
+              <span>{supportFiles.length ? `${supportFiles.length} source file${supportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report or image to refine ideation"}</span>
+              <input type="file" accept=".pdf,.txt,.md,image/*" multiple onChange={(event) => setSupportFiles(Array.from(event.target.files || []))} />
             </label>
             <form className="refine-form rail-form" onSubmit={submitRefinement}>
+              <label className="refine-input-label" htmlFor="architecture-refinement">Your refinement message</label>
               <textarea
+                id="architecture-refinement"
                 aria-label="Describe how to improve the generated design"
                 value={refinement}
                 onChange={(event) => setRefinement(event.target.value)}
@@ -1720,18 +1803,17 @@ function DesignResultsPage({ prompt, result, accepted, evidenceViewpoint, onEvid
             viewpoint={evidenceViewpoint}
             onViewpointChange={onEvidenceViewpointChange}
             onSubmit={() => onOpenEvidence(evidenceViewpoint)}
+            compact
           />
 
-          <article className="panel human-loop-panel">
-            <h3><Search size={20} />Previous Solutions</h3>
-            <p>Open a separate review page for prior papers, device-family clues, and similar public solution notes.</p>
-            <button className="primary evidence-only-button" type="button" onClick={() => onOpenSolutions(evidenceViewpoint)}>Open Previous Solutions</button>
+          <article className="panel compact-review-card">
+            <button className="compact-review-link" type="button" onClick={() => onOpenSolutions(evidenceViewpoint)}>
+              <Search size={20} />
+              <span><strong>Previous solutions</strong><small>Prior papers and device-family clues</small></span>
+              <em>Open</em>
+            </button>
           </article>
 
-          <article className="panel human-loop-panel">
-            <h3><Eye size={20} />Evidence hidden by default</h3>
-            <p>The concept cards use retrieved evidence for scoring and trade-offs, but raw evidence, clinical guidance, and prior solution details live on separate review pages.</p>
-          </article>
         </aside>
       </section>
     </div>
@@ -1826,7 +1908,7 @@ function EvidencePage({ prompt, result, viewpoint, onViewpointChange, onBack }) 
   );
 }
 
-function PreviousSolutionsPage({ result, viewpoint, onViewpointChange, onBack }) {
+function PreviousSolutionsPage({ result, onBack }) {
   if (!result) {
     return (
       <div className="empty-results">
@@ -1845,17 +1927,7 @@ function PreviousSolutionsPage({ result, viewpoint, onViewpointChange, onBack })
           <h1>Similar or previous solutions</h1>
           <p>Prior solution notes live here so the architecture page can stay focused on concept comparison and refinement.</p>
         </div>
-        <article className="panel review-control-card">
-          <h3><Eye size={20} />Reviewer Viewpoint</h3>
-          <div className="viewpoint-grid" role="group" aria-label="Previous solution viewpoint">
-            {evidenceViewpoints.filter((item) => ["doctor", "engineer", "researcher", "regulatory"].includes(item.id)).map(({ id, label, icon: Icon }) => (
-              <button type="button" className={viewpoint === id ? "active" : ""} key={id} onClick={() => onViewpointChange(id)}>
-                <Icon size={16} />{label}
-              </button>
-            ))}
-          </div>
-          <button className="ghost evidence-only-button" onClick={onBack}>Back to Architecture</button>
-        </article>
+        <button className="ghost evidence-only-button" onClick={onBack}>Back to Architecture</button>
       </section>
       <SimilarSolutionsPanel result={result} />
     </div>
@@ -2066,11 +2138,11 @@ function FutureDirectionBriefPage({ direction, originalPrompt, result, onBack, o
     return () => timers.forEach(clearTimeout);
   }, [status]);
 
-  async function submit(event) {
+  async function submit(event, skipped = false) {
     event.preventDefault();
     const questions = guidedCadQuestions.slice(1);
     const question = questions[step];
-    const answer = String(answers[question.key] || "").trim();
+    const answer = skipped ? GUIDED_SKIP_VALUE : String(answers[question.key] || "").trim();
     if (!answer || status === "loading") return;
     const nextAnswers = { ...answers, [question.key]: answer };
     if (step < questions.length - 1) {
@@ -2131,6 +2203,7 @@ function FutureDirectionBriefPage({ direction, originalPrompt, result, onBack, o
           loadingLabel="Searching evidence and generating concepts..."
           onChange={(value) => setAnswers((current) => ({ ...current, [questions[step].key]: value }))}
           onSubmit={submit}
+          onSkip={() => submit({ preventDefault: () => {} }, true)}
           onBack={() => step === 0 ? onBack() : setStep((current) => current - 1)}
         />
       )}
@@ -2151,7 +2224,7 @@ function ConceptIdeationCard({ option, recommended, selected, onSelect }) {
           <span>{score}</span>
         </div>
       </div>
-      <ConceptIllustration formFactor={option.formFactor} title={option.title} />
+      <ConceptIllustration formFactor={option.formFactor} title={option.title} context={`${option.title} ${option.plainDescription || ""} ${option.bestFor || ""}`} />
       <p>{option.plainDescription}</p>
       <div className="evidence-strength-bars">
         {Object.entries(option.evidenceStrength || {}).map(([label, value]) => (
@@ -2178,8 +2251,20 @@ function ConceptIdeationCard({ option, recommended, selected, onSelect }) {
   );
 }
 
-function EvidenceRequestPanel({ viewpoint, onViewpointChange, onSubmit, actionLabel = "Open Evidence Page" }) {
+function EvidenceRequestPanel({ viewpoint, onViewpointChange, onSubmit, actionLabel = "Open Evidence Page", compact = false }) {
   const activeView = evidenceViewpoints.find((item) => item.id === viewpoint) || evidenceViewpoints[0];
+
+  if (compact) {
+    return (
+      <article className="panel compact-review-card">
+        <button className="compact-review-link" type="button" onClick={onSubmit}>
+          <BookOpen size={20} />
+          <span><strong>Evidence</strong><small>{activeView.label} viewpoint</small></span>
+          <em>Open</em>
+        </button>
+      </article>
+    );
+  }
 
   return (
     <article className="panel evidence-request-panel">
@@ -2203,14 +2288,14 @@ function clampUiScore(value) {
   return Math.max(0, Math.min(100, score));
 }
 
-function ConceptIllustration({ formFactor, title }) {
+function ConceptIllustration({ formFactor, title, context = "" }) {
   const normalized = String(formFactor || "").toLowerCase();
   return (
     <div className={`concept-image concept-image-${normalized.replace(/[^a-z0-9]+/g, "-") || "generic"}`}>
       <Canvas camera={{ position: [2.8, 2.1, 3.2], fov: 42 }}>
         <ambientLight intensity={0.72} />
         <directionalLight position={[3, 4, 3]} intensity={1.1} />
-        <ConceptPreviewShape formFactor={normalized} />
+        <ConceptPreviewShape formFactor={normalized} context={context} />
         <OrbitControls enableZoom={false} enablePan={false} autoRotate autoRotateSpeed={1.2} />
       </Canvas>
       <div className="concept-image-caption">
@@ -2221,12 +2306,14 @@ function ConceptIllustration({ formFactor, title }) {
   );
 }
 
-function ConceptPreviewShape({ formFactor }) {
+function ConceptPreviewShape({ formFactor, context = "" }) {
   const cyan = "#08c9d6";
   const blue = "#2d86ff";
   const green = "#41c96b";
   const yellow = "#f3bc26";
   const purple = "#9b55e6";
+  const referenceText = `${formFactor} ${context}`.toLowerCase();
+  const ankleBrace = /ankle|brace|sprain|foot|support shell/.test(referenceText);
   const elongatedObject = /\b(sword|blade|stick|cane|bat|wand|rod|bar|club|racket)\b/.test(formFactor);
   const shell = formFactor.includes("mouth") || formFactor.includes("retainer") ? yellow
     : elongatedObject ? yellow
@@ -2376,6 +2463,38 @@ function ConceptPreviewShape({ formFactor }) {
   }
 
   if (formFactor.includes("cast")) {
+    if (ankleBrace) {
+      return (
+        <group rotation={[0.18, 0.42, -0.08]}>
+          <mesh position={[-0.48, 0.08, 0]} scale={[0.16, 1.18, 0.26]}>
+            <boxGeometry args={[1, 1, 1]} />
+            <meshStandardMaterial color={shell} metalness={0.08} roughness={0.56} />
+          </mesh>
+          <mesh position={[0.48, 0.08, 0]} scale={[0.16, 1.18, 0.26]}>
+            <boxGeometry args={[1, 1, 1]} />
+            <meshStandardMaterial color={shell} metalness={0.08} roughness={0.56} />
+          </mesh>
+          <mesh position={[0, -0.78, 0.02]} scale={[0.74, 0.18, 0.42]}>
+            <boxGeometry args={[1, 1, 1]} />
+            <meshStandardMaterial color={shell} metalness={0.08} roughness={0.56} />
+          </mesh>
+          <mesh position={[0, 0.22, 0.26]} rotation={[Math.PI / 2, 0, 0]} scale={[0.64, 0.64, 0.64]}>
+            <torusGeometry args={[0.62, 0.075, 16, 48]} />
+            <meshStandardMaterial color={cyan} metalness={0.2} roughness={0.38} />
+          </mesh>
+          {[-0.42, 0.42].map((x) => (
+            <mesh key={x} position={[x, -0.18, 0.3]} scale={[0.5, 0.09, 0.07]}>
+              <boxGeometry args={[1, 1, 1]} />
+              <meshStandardMaterial color={blue} metalness={0.18} roughness={0.42} />
+            </mesh>
+          ))}
+          <mesh position={[0.34, 0.34, 0.34]} scale={[0.18, 0.24, 0.1]}>
+            <boxGeometry args={[1, 1, 1]} />
+            <meshStandardMaterial color={cyan} emissive={cyan} emissiveIntensity={0.12} />
+          </mesh>
+        </group>
+      );
+    }
     return (
       <group rotation={[0.2, 0.45, -0.12]}>
         <mesh scale={[0.55, 0.55, 1.55]}>
@@ -2706,15 +2825,6 @@ function TechnicalEvidenceOptions({ result, viewpoint = "engineer" }) {
     regulatory: ["Definitions", "Guidelines & Standards"]
   };
   const groups = allGroups.filter((group) => (allowedByViewpoint[viewpoint] || allowedByViewpoint.engineer).includes(group.title));
-  const maxItems = {
-    common: 3,
-    caregiver: 4,
-    doctor: 8,
-    engineer: 10,
-    researcher: 14,
-    regulatory: 8
-  }[viewpoint] || 8;
-
   return (
     <article className="panel evidence-options-panel">
       <h3><ClipboardList size={20} />Evidence For {evidenceViewpoints.find((item) => item.id === viewpoint)?.label || "Reviewer"}</h3>
@@ -2724,13 +2834,12 @@ function TechnicalEvidenceOptions({ result, viewpoint = "engineer" }) {
             <summary><Icon size={18} />{title}<span>{items.length}</span></summary>
             <div className="option-list">
               {items.length === 0 && <p>No items retrieved.</p>}
-              {items.slice(0, maxItems).map((item, index) => (
+              {items.map((item, index) => (
                 <div className="option-row" key={`${title}-${item.label}-${index}`}>
                   <strong>{item.label}</strong>
                   <small>{item.detail}</small>
                 </div>
               ))}
-              {items.length > maxItems && <p>Showing {maxItems} of {items.length} items for this viewpoint.</p>}
             </div>
           </details>
         ))}
@@ -2923,16 +3032,6 @@ function cadInsightCards(result) {
       impact: "Retrieved"
     });
   }
-  if (result.guidelines?.length) {
-    cards.push({
-      title: "Clinical Guidance",
-      text: `${result.guidelines.length} guideline excerpts were retrieved from the local MedlinePlus/ONC/USCDI index.`,
-      impact: "Indexed"
-    });
-  }
-  if (result.cadLayout?.caveat) {
-    cards.push({ title: "CAD Caveat", text: result.cadLayout.caveat, impact: "Concept only" });
-  }
   return cards;
 }
 
@@ -2955,14 +3054,6 @@ function ExplorePage({ prompt, result, onOpenCad }) {
   return (
     <div className="explore-page">
       <section className="explore-overview-grid">
-        <Panel title="Knowledge Sources (RAG)" icon={Search} items={["PrimeKG knowledge graph", "Semantic Scholar papers", "Europe PMC papers", "MedlinePlus health topics", "ONC SAFER Guides", "USCDI data classes", "Named standards references"]} />
-        <Panel title="Extracted Prompt" icon={SlidersHorizontal} items={[
-          `Prompt mode: ${result.promptProfile?.roleLabel || "Not recorded"}`,
-          `Engineering search: ${result.promptProfile?.engineeringPrompt || prompt || "not recorded"}`,
-          `Disease: ${result.extraction?.disease || "not detected"}`,
-          `Symptom: ${result.extraction?.symptomPhrase || "not detected"}`,
-          `Device intent: ${result.extraction?.deviceIntent || "not detected"}`
-        ]} />
         <article className="panel generated-design-card">
           <h3><UserRound size={20} />Architecture</h3>
           <div className="generated-design-summary">
@@ -2977,7 +3068,32 @@ function ExplorePage({ prompt, result, onOpenCad }) {
 
       <section className="main-area explore-main">
         <h1>Retrieval-Augmented Design Exploration</h1>
-        {prompt && <p>{prompt}</p>}
+        <article className="panel retrieval-brief-card">
+          <div className="retrieval-brief-heading">
+            <div>
+              <span className="eyebrow">Design brief used for retrieval</span>
+              <h3>{result.promptProfile?.roleLabel || "User"} perspective</h3>
+            </div>
+            <span className="chip">Evidence informs scoring</span>
+          </div>
+          <div className="retrieval-original-request">
+            <strong>Original request</strong>
+            <p>{plainSnippet(result.promptProfile?.originalPrompt || prompt || "No original request recorded.", 360)}</p>
+            {(result.promptProfile?.originalPrompt || prompt || "").length > 360 && (
+              <details>
+                <summary>View full request</summary>
+                <p>{result.promptProfile?.originalPrompt || prompt}</p>
+              </details>
+            )}
+          </div>
+          <div className="retrieval-search-label">Normalized search used for evidence retrieval</div>
+          <p>{result.promptProfile?.engineeringPrompt || prompt || "No normalized engineering prompt recorded."}</p>
+          <div className="retrieval-brief-facts">
+            <span><strong>Condition</strong>{result.extraction?.disease || "Not detected"}</span>
+            <span><strong>Signal / symptom</strong>{result.extraction?.symptomPhrase || "Not detected"}</span>
+            <span><strong>Device intent</strong>{result.extraction?.deviceIntent || "Not detected"}</span>
+          </div>
+        </article>
         <div className="metric-row">
           {metrics.map((item) => <div className="metric" key={item}>{item}</div>)}
         </div>
@@ -3015,7 +3131,6 @@ function ExplorePage({ prompt, result, onOpenCad }) {
           </article>
         )}
         <Panel title="Rationale & Key Evidence" icon={FileText} items={evidenceItems(result)} />
-        <CompareTable result={result} />
       </section>
     </div>
   );
@@ -3064,10 +3179,10 @@ function CadPage({ prompt, result, onResultUpdate }) {
     setShowPreview(true);
   }
 
-  async function advanceGuidedCad(event) {
+  async function advanceGuidedCad(event, skipped = false) {
     event.preventDefault();
     const question = guidedCadQuestions[guidedStep];
-    const answer = String(guidedAnswers[question.key] || "").trim();
+    const answer = skipped ? GUIDED_SKIP_VALUE : String(guidedAnswers[question.key] || "").trim();
     if (!answer || guidedStatus === "loading") return;
 
     const nextAnswers = { ...guidedAnswers, [question.key]: answer };
@@ -3132,13 +3247,12 @@ function CadPage({ prompt, result, onResultUpdate }) {
   return (
     <div className="cad-grid">
       <aside className="left-rail">
-        <article className="panel cad-source-panel">
+        <article className="panel cad-source-panel compact-source-panel">
           <h3><Box size={20} />CAD Source</h3>
           <div className="segmented-control cad-source-control" role="group" aria-label="CAD source">
             <button className={cadMode === "generated" ? "active" : ""} disabled={!selectedConcept} onClick={() => setCadMode("generated")}>Generated Specs</button>
             <button className={cadMode === "upload" ? "active" : ""} onClick={() => setCadMode("upload")}>Upload STL</button>
           </div>
-          <p>{cadMode === "generated" ? "Use the accepted concept to create engineering specs and an enhanced 3D concept preview." : "Upload an STL file, then drag to rotate and scroll to zoom."}</p>
         </article>
       </aside>
       <section className="cad-stage">
@@ -3150,6 +3264,7 @@ function CadPage({ prompt, result, onResultUpdate }) {
             error={guidedError}
             onChange={(value) => setGuidedAnswers((current) => ({ ...current, [guidedCadQuestions[guidedStep].key]: value }))}
             onSubmit={advanceGuidedCad}
+            onSkip={() => advanceGuidedCad({ preventDefault: () => {} }, true)}
             onBack={() => setGuidedStep((current) => Math.max(0, current - 1))}
           />
         )}
@@ -3168,7 +3283,7 @@ function CadPage({ prompt, result, onResultUpdate }) {
       </section>
       <aside className="right-rail cad-copy">
         <h1>{showGeneratedDetails ? specLayout.device : cadMode === "generated" ? selectedConcept?.title || "Guided CAD Workspace" : "Uploaded STL Workspace"}</h1>
-        {showGeneratedDetails && prompt && <p>{prompt}</p>}
+        {showGeneratedDetails && prompt && <CadRequestSummary prompt={prompt} result={result} />}
         {cadMode === "generated" && !guidedComplete && selectedConcept && (
           <article className="explain guided-brief-status"><strong>Interactive engineering brief</strong><p>Answer each question in your own words. Specs, hardware layers, and CAD stay paused until the brief is complete.</p><span>Human input required</span></article>
         )}
@@ -3196,8 +3311,8 @@ function CadPage({ prompt, result, onResultUpdate }) {
             <p className="refine-depth-note">{(promptAudiences.find((item) => item.id === cadRefineAudience) || promptAudiences[0]).description}</p>
             <label className="support-upload refine-upload">
               <CloudUpload size={16} />
-              <span>{cadSupportFiles.length ? `${cadSupportFiles.length} file${cadSupportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report"}</span>
-              <input type="file" accept=".pdf,.txt,.md" multiple onChange={(event) => setCadSupportFiles(Array.from(event.target.files || []).slice(0, 3))} />
+              <span>{cadSupportFiles.length ? `${cadSupportFiles.length} file${cadSupportFiles.length === 1 ? "" : "s"} attached` : "Add PDF/manual/report or image"}</span>
+              <input type="file" accept=".pdf,.txt,.md,image/*" multiple onChange={(event) => setCadSupportFiles(Array.from(event.target.files || []).slice(0, 3))} />
             </label>
             <form className="refine-form cad-refine-form" onSubmit={refineCad}>
               <textarea rows={4} value={cadRefinement} onChange={(event) => setCadRefinement(event.target.value)} placeholder="Refine dimensions, component placement, material assumptions, or constraints..." />
@@ -3236,6 +3351,8 @@ const guidedCadQuestions = [
   { key: "biometrics", title: "What patient or user biometrics should we use?", prompt: "Provide the measurements that should influence fit or reach. Leave unknown values as unknown; do not guess them.", placeholder: "Example: Height 5'10, weight 180 lb, head circumference 59 cm, estimated reach 74 cm." },
   { key: "complexity", title: "How should the device be assembled?", prompt: "Describe whether it should be one piece, modular, removable, serviceable, or made from separate components.", placeholder: "Example: Separate removable electronics pod with replaceable battery and a one-piece soft liner." }
 ];
+
+const GUIDED_SKIP_VALUE = "Not specified yet — user chose to decide this later.";
 
 function initialGuidedCadAnswers(concept) {
   return { device: concept?.title || concept?.formFactor || "" };
@@ -3285,7 +3402,7 @@ function futureDirectionPrompt({ originalPrompt, direction, answers, result }) {
   ].join("\n");
 }
 
-function GuidedCadIntake({ questions = guidedCadQuestions, step, answers, status, error, phaseLabel = "Interactive Phase 2", submitLabel = "Build Specs From My Brief", loadingLabel = "Applying your complete brief to the engineering spec and CAD layers.", onChange, onSubmit, onBack }) {
+function GuidedCadIntake({ questions = guidedCadQuestions, step, answers, status, error, phaseLabel = "Interactive Phase 2", submitLabel = "Build Specs From My Brief", loadingLabel = "Applying your complete brief to the engineering spec and CAD layers.", onChange, onSubmit, onSkip, onBack }) {
   const question = questions[step];
   const answer = answers[question.key] || "";
   return (
@@ -3300,12 +3417,29 @@ function GuidedCadIntake({ questions = guidedCadQuestions, step, answers, status
         <textarea aria-label={question.title} value={answer} onChange={(event) => onChange(event.target.value)} placeholder={question.placeholder} rows={7} autoFocus />
         <div className="guided-cad-actions">
           <button type="button" className="ghost" disabled={step === 0 || status === "loading"} onClick={onBack}>Back</button>
+          {onSkip && <button type="button" className="ghost guided-skip" disabled={status === "loading"} onClick={onSkip}>Skip for now</button>}
           <button type="submit" className="primary" disabled={!answer.trim() || status === "loading"}>{status === "loading" ? loadingLabel : step === questions.length - 1 ? submitLabel : "Next Question"}</button>
         </div>
       </form>
       {status === "loading" && <p className="guided-cad-loading"><RefreshCw size={16} /> {loadingLabel}</p>}
       {error && <div className="design-status error"><span className="status-dot error" />{error}</div>}
     </div>
+  );
+}
+
+function CadRequestSummary({ prompt, result }) {
+  const request = result?.promptProfile?.originalPrompt || prompt || "No design request recorded.";
+  return (
+    <article className="cad-request-summary">
+      <span className="eyebrow">Design request</span>
+      <p>{plainSnippet(request, 360)}</p>
+      {request.length > 360 && (
+        <details>
+          <summary>View full request</summary>
+          <p>{request}</p>
+        </details>
+      )}
+    </article>
   );
 }
 
